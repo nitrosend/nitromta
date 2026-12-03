@@ -19,6 +19,8 @@ const USAGE: &str =
     "usage: nitromta <command> [--option value ...] | nitromta --version | nitromta --help
 
   run --config <file>             serve
+  probe --listen <loopback:port> --source-ip <ipv4> --helo <name>
+        --sender <address> --token-file <file>   serve recipient observations
   check --config <file>           check a stopped engine's store
   key --to <file>                 write the installation's next key
   key list --config <file>        the installation's keys, by ID, and which seals
@@ -201,6 +203,22 @@ pub fn command(options: &Options) -> Result<(), String> {
         [] if options.switch("version") => {
             println!("nitromta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        ["probe"] => {
+            options.only(&["listen", "source-ip", "helo", "sender", "token-file"])?;
+            crate::probe::run(crate::probe::Config {
+                listen: options
+                    .required("listen")?
+                    .parse()
+                    .map_err(|_| "--listen must be a socket address")?,
+                source: options
+                    .required("source-ip")?
+                    .parse()
+                    .map_err(|_| "--source-ip must be an IPv4 address")?,
+                helo: options.required("helo")?,
+                sender: options.required("sender")?,
+                token_file: Path::new(options.required("token-file")?),
+            })
         }
         ["check"] => {
             options.only(&[])?;

@@ -219,3 +219,28 @@ holds. Policy changes are JSON lines on `nitromta admin`: `put_account`,
 `put_tenant`, `create_login`, `create_access_key`, `create_subscription`,
 `suppress` and `unsuppress`, and a `remove_` for each kind. Each takes
 effect at once and is kept in the store.
+
+## Recipient verification probe
+
+Run the optional probe separately from the mail engine. Use its own IPv4
+egress and a controlled SMTP envelope sender on that identity:
+
+```sh
+nitromta probe --listen 127.0.0.1:9080 --source-ip <probe-ipv4> \
+  --helo <probe-hostname> --sender <probe-envelope-address> \
+  --token-file <private-token-file>
+```
+
+The listener requires loopback. Connect it to the calling application through
+a private HTTPS reverse proxy with access restricted to that application.
+Use a random bearer token of at least 32 characters, stored in the token file
+and the caller's credentials. Give the probe egress matching forward and
+reverse DNS and authorize the envelope sender domain for that IP.
+
+Send one JSON object with `recipient`, the resolved MX `host`, and its public
+IPv4 `ip` to `POST /v1/probes`, using `Authorization: Bearer <token>`. The
+caller owns DNS. The probe connects to the supplied public IPv4 on TCP 25,
+requires certificate-verified STARTTLS, issues the SMTP envelope and closes
+after the recipient reply. It returns `stage`, `code`, `enhanced_code`, and
+`elapsed_ms`. Receiver throttling can return a short-lived cooldown instead
+of a new observation. Callers interpret results and decide whether to retry.

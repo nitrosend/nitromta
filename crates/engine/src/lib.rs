@@ -60,6 +60,7 @@ mod log;
 mod operator;
 mod policy;
 mod privileges;
+mod probe;
 mod scheduler;
 mod sealing;
 mod ses;

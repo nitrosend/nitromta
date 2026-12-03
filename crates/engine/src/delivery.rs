@@ -1490,7 +1490,7 @@ fn attempted(outcome: &Outcome) -> Attempted {
 
 /// A socket to connect to `ip`, bound to `source`, an egress's address,
 /// when there is one.
-fn socket(ip: IpAddr, source: Option<SocketAddr>) -> std::io::Result<TcpSocket> {
+pub(crate) fn socket(ip: IpAddr, source: Option<SocketAddr>) -> std::io::Result<TcpSocket> {
     let socket = if ip.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
