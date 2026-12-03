@@ -6,6 +6,8 @@
 usage: nitromta <command> [--option value ...] | nitromta --version | nitromta --help
 
   run --config <file>             serve
+  probe --listen <loopback:port> --source-ip <ipv4> --helo <name>
+        --sender <address> --token-file <file>   serve recipient observations
   check --config <file>           check a stopped engine's store
   key --to <file>                 write the installation's next key
   key list --config <file>        the installation's keys, by ID, and which seals
