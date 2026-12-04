@@ -253,6 +253,7 @@ IPv4 `ip` to `POST /v1/probes`, using `Authorization: Bearer <token>`. The
 caller owns DNS. The probe connects to the supplied public IPv4 on TCP 25,
 requires certificate-verified STARTTLS, issues the SMTP envelope and closes
 after the recipient reply. It returns `stage`, `code`, `enhanced_code`,
-`elapsed_ms`, and `said`, the first line of the reply it stopped at with its
-code, in printable ASCII and at most 200 characters. Receiver throttling can return a short-lived cooldown instead
+`elapsed_ms`, and `said`, the reply it stopped at in the server's words with
+its code: its lines joined, printable ASCII, cut at a word within 200
+characters. Receiver throttling can return a short-lived cooldown instead
 of a new observation. Callers interpret results and decide whether to retry.

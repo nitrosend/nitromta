@@ -123,23 +123,35 @@ fn callers(text: &str) -> Result<Vec<Caller>, String> {
     Ok(callers)
 }
 
-/// The first line of a reply with its code, as the server wrote it: printable ASCII only, cut at
-/// `SAID_LIMIT` characters.
+/// A reply in the server's own words with its code: its lines joined, each continuation without
+/// the enhanced code it repeats, printable ASCII only, and cut at a word within `SAID_LIMIT`.
 fn said(reply: &Reply) -> Option<String> {
-    let line: String = reply
-        .lines
-        .first()?
+    let first = reply.lines.first()?.trim();
+    let repeated = first
+        .split_ascii_whitespace()
+        .next()
+        .filter(|word| word.contains('.') && word.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let mut text = first.to_owned();
+    for line in reply.lines.iter().skip(1) {
+        let line = line.trim();
+        let line = repeated
+            .and_then(|code| line.strip_prefix(code))
+            .map_or(line, str::trim_start);
+        if !line.is_empty() {
+            text.push(' ');
+            text.push_str(line);
+        }
+    }
+    let text: String = text
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .collect();
-    let line = format!("{} {}", reply.code, line.trim());
-    Some(
-        line.chars()
-            .take(SAID_LIMIT)
-            .collect::<String>()
-            .trim_end()
-            .to_owned(),
-    )
+    let mut said = format!("{} {}", reply.code, text.trim());
+    if said.len() > SAID_LIMIT {
+        let cut = said[..=SAID_LIMIT].rfind(' ').unwrap_or(SAID_LIMIT);
+        said.truncate(cut);
+    }
+    Some(said.trim_end().to_owned())
 }
 
 #[derive(Deserialize)]
@@ -695,12 +707,25 @@ mod tests {
     }
 
     #[test]
-    fn said_keeps_the_first_line_printable_and_short() {
-        let mut reply = Reply::new(250, "2.1.5 OK \u{7}x\tthere");
-        reply.lines.push("second line".to_owned());
-        assert_eq!(said(&reply).as_deref(), Some("250 2.1.5 OK xthere"));
-        let long = Reply::new(550, "5.1.1 ".to_owned() + &"y".repeat(400));
-        assert_eq!(said(&long).unwrap().len(), SAID_LIMIT);
+    fn said_joins_the_replys_lines_printable_and_cut_at_a_word() {
+        let mut gmail = Reply::new(
+            550,
+            "5.1.1 The email account that you tried to reach does not exist. Please try",
+        );
+        gmail
+            .lines
+            .push("5.1.1 double-checking the recipient's email address".to_owned());
+        assert_eq!(
+            said(&gmail).as_deref(),
+            Some(
+                "550 5.1.1 The email account that you tried to reach does not exist. Please try double-checking the recipient's email address"
+            )
+        );
+        let noisy = Reply::new(250, "2.1.5 OK \u{7}x\tthere");
+        assert_eq!(said(&noisy).as_deref(), Some("250 2.1.5 OK xthere"));
+        let long = Reply::new(550, "5.1.1 ".to_owned() + &"word ".repeat(80));
+        let cut = said(&long).unwrap();
+        assert!(cut.len() <= SAID_LIMIT && cut.ends_with("word"), "{cut}");
         assert!(Observation::new("timeout", None).said.is_none());
     }
 
