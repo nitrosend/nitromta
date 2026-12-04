@@ -1,6 +1,6 @@
 //! A private, envelope-only SMTP probe. It has no message or delivery queue.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -27,23 +27,119 @@ const REQUEST_LIMIT: usize = 1024;
 const CONNECTIONS: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(60);
+/// The most of a reply's first line an observation carries.
+const SAID_LIMIT: usize = 200;
 
 pub struct Config<'a> {
     pub listen: SocketAddr,
     pub source: Ipv4Addr,
     pub helo: &'a str,
     pub sender: &'a str,
-    pub token_file: &'a Path,
+    pub keys_file: &'a Path,
+}
+
+/// One caller's bearer token and its share of the probe's connections. Callers share the egress
+/// and its cooldowns, so a throttled receiver rests for all of them, but none can take the
+/// connections another is owed.
+struct Caller {
+    key: Key,
+    auth: Tag,
+    slots: Semaphore,
 }
 
 struct Probe {
     source: SocketAddr,
     helo: String,
     sender: Address,
-    auth_key: Key,
-    auth: Tag,
+    callers: Vec<Caller>,
     tls: TlsConnector,
     cooling: Mutex<HashMap<String, Instant>>,
+}
+
+/// The keys file: one caller a line, `<name> <connections> <token>`. Names and tokens are each
+/// unique, and the callers' connections together fit within the probe's.
+fn callers(text: &str) -> Result<Vec<Caller>, String> {
+    let mut names = HashSet::new();
+    let mut tokens = HashSet::new();
+    let mut callers = Vec::new();
+    let mut total = 0;
+    for (index, line) in text.lines().enumerate() {
+        let at = index + 1;
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        let [name, connections, token] = fields[..] else {
+            if fields.is_empty() {
+                continue;
+            }
+            return Err(format!(
+                "keys file line {at}: expected a name, a connection count and a token"
+            ));
+        };
+        if !(1..=32).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!(
+                "keys file line {at}: a name is 1 to 32 lowercase letters, digits or hyphens"
+            ));
+        }
+        let connections = connections
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=CONNECTIONS).contains(n))
+            .ok_or_else(|| {
+                format!("keys file line {at}: connections must be 1 to {CONNECTIONS}")
+            })?;
+        if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(format!(
+                "keys file line {at}: a token must be 32 to 256 printable ASCII characters"
+            ));
+        }
+        if !names.insert(name) {
+            return Err(format!("keys file line {at}: {name} is named twice"));
+        }
+        if !tokens.insert(token) {
+            return Err(format!(
+                "keys file line {at}: that token is already another caller's"
+            ));
+        }
+        total += connections;
+        let key = Key::new(HMAC_SHA256, token.as_bytes());
+        let auth = hmac::sign(&key, format!("Bearer {token}").as_bytes());
+        callers.push(Caller {
+            key,
+            auth,
+            slots: Semaphore::new(connections),
+        });
+    }
+    if callers.is_empty() {
+        return Err("the keys file names no caller".into());
+    }
+    if total > CONNECTIONS {
+        return Err(format!(
+            "the callers' connections add up to {total}, more than the probe's {CONNECTIONS}"
+        ));
+    }
+    Ok(callers)
+}
+
+/// The first line of a reply with its code, as the server wrote it: printable ASCII only, cut at
+/// `SAID_LIMIT` characters.
+fn said(reply: &Reply) -> Option<String> {
+    let line: String = reply
+        .lines
+        .first()?
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let line = format!("{} {}", reply.code, line.trim());
+    Some(
+        line.chars()
+            .take(SAID_LIMIT)
+            .collect::<String>()
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -61,6 +157,9 @@ struct Observation {
     enhanced_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recipient_failure: Option<&'static str>,
+    /// The reply's first line with its code, for a caller that shows the server's own words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
     elapsed_ms: u128,
 }
 
@@ -83,6 +182,7 @@ impl Observation {
             code,
             enhanced_code,
             recipient_failure: None,
+            said: reply.and_then(said),
             elapsed_ms: 0,
         }
     }
@@ -122,20 +222,13 @@ pub fn run(config: Config<'_>) -> Result<(), String> {
     DnsName::try_from(config.helo).map_err(|_| "the probe HELO must be a DNS name")?;
     let sender =
         Address::parse(config.sender).map_err(|e| format!("probe envelope sender: {e}"))?;
-    let token = std::fs::read_to_string(config.token_file)
-        .map_err(|e| format!("reading probe token file: {e}"))?;
-    let token = token.trim();
-    if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("the probe token must be 32 to 256 printable ASCII characters".into());
-    }
-    let auth_key = Key::new(HMAC_SHA256, token.as_bytes());
-    let auth = hmac::sign(&auth_key, format!("Bearer {token}").as_bytes());
+    let keys = std::fs::read_to_string(config.keys_file)
+        .map_err(|e| format!("reading probe keys file: {e}"))?;
     let probe = Arc::new(Probe {
         source: SocketAddr::from((config.source, 0)),
         helo: config.helo.to_owned(),
         sender,
-        auth_key,
-        auth,
+        callers: callers(&keys)?,
         tls: TlsConnector::from(crate::tls::verified(crate::tls::authorities(None)?)?),
         cooling: Mutex::default(),
     });
@@ -175,19 +268,25 @@ async fn serve(listen: SocketAddr, probe: Arc<Probe>) -> std::io::Result<()> {
 }
 
 impl Probe {
+    /// The caller whose token the request bears, if any.
+    fn caller(&self, header: Option<&header::HeaderValue>) -> Option<&Caller> {
+        let header = header?.as_bytes();
+        self.callers
+            .iter()
+            .find(|caller| hmac::verify(&caller.key, header, caller.auth.as_ref()).is_ok())
+    }
+
     async fn handle(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         if request.method() != Method::POST || request.uri().path() != "/v1/probes" {
             return response(StatusCode::NOT_FOUND, &());
         }
-        let authorized = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .is_some_and(|header| {
-                hmac::verify(&self.auth_key, header.as_bytes(), self.auth.as_ref()).is_ok()
-            });
-        if !authorized {
+        let Some(caller) = self.caller(request.headers().get(header::AUTHORIZATION)) else {
             return response(StatusCode::UNAUTHORIZED, &());
-        }
+        };
+        // A caller past its share is told at once, and retries when it chooses.
+        let Ok(_slot) = caller.slots.try_acquire() else {
+            return response(StatusCode::TOO_MANY_REQUESTS, &());
+        };
         let Ok(Ok(body)) = tokio::time::timeout(
             DEADLINE,
             Limited::new(request.into_body(), REQUEST_LIMIT).collect(),
@@ -407,7 +506,10 @@ mod tests {
                 json.get("recipient_failure").and_then(|v| v.as_str()),
                 expected
             );
-            assert!(!json.to_string().contains(text));
+            assert_eq!(
+                json.get("said").and_then(|v| v.as_str()),
+                Some(format!("550 {text}").as_str())
+            );
         }
         let reply = Reply::new(550, directory);
         assert!(
@@ -486,13 +588,11 @@ mod tests {
             );
             assert!(line.is_empty());
         });
-        let auth_key = Key::new(HMAC_SHA256, b"fixture secret");
         let probe = Probe {
             source: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             helo: "probe.example".to_owned(),
             sender: Address::parse("probe@probe.example").unwrap(),
-            auth: hmac::sign(&auth_key, b"fixture auth"),
-            auth_key,
+            callers: callers(&format!("fixture 1 {}", "f".repeat(32))).unwrap(),
             tls: TlsConnector::from(crate::tls::verified(roots).unwrap()),
             cooling: Mutex::default(),
         };
@@ -507,10 +607,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            (result.stage, result.code, result.enhanced_code.as_deref()),
-            ("rcpt_to", Some(550), Some("5.1.1"))
+            (
+                result.stage,
+                result.code,
+                result.enhanced_code.as_deref(),
+                result.said.as_deref()
+            ),
+            (
+                "rcpt_to",
+                Some(550),
+                Some("5.1.1"),
+                Some("550 5.1.1 mailbox missing")
+            )
         );
         server.await.unwrap();
+    }
+
+    fn probe_with(keys: &str) -> Probe {
+        Probe {
+            source: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            helo: "probe.example".to_owned(),
+            sender: Address::parse("probe@probe.example").unwrap(),
+            callers: callers(keys).unwrap(),
+            tls: TlsConnector::from(crate::tls::verified(rustls::RootCertStore::empty()).unwrap()),
+            cooling: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn each_caller_is_known_by_its_own_token_and_held_to_its_own_share() {
+        let nitrosend = "n".repeat(40);
+        let sourcey = "s".repeat(40);
+        let probe = probe_with(&format!(
+            "nitrosend 12 {nitrosend}\n\nsourcey 4 {sourcey}\n"
+        ));
+        let bearer =
+            |token: &str| header::HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        let sourcey_caller = probe.caller(Some(&bearer(&sourcey))).unwrap();
+        assert!(std::ptr::eq(sourcey_caller, &probe.callers[1]));
+        assert!(std::ptr::eq(
+            probe.caller(Some(&bearer(&nitrosend))).unwrap(),
+            &probe.callers[0]
+        ));
+        for refused in [
+            Some(bearer(&"x".repeat(40))),
+            Some(header::HeaderValue::from_str(&sourcey).unwrap()),
+            None,
+        ] {
+            assert!(probe.caller(refused.as_ref()).is_none());
+        }
+        let held: Vec<_> = (0..4)
+            .map(|_| sourcey_caller.slots.try_acquire().unwrap())
+            .collect();
+        assert!(sourcey_caller.slots.try_acquire().is_err());
+        assert!(probe.callers[0].slots.try_acquire().is_ok());
+        drop(held);
+        assert!(sourcey_caller.slots.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn a_keys_file_is_refused_unless_every_caller_is_whole_and_the_shares_fit() {
+        let token = |c: &str| c.repeat(32);
+        for (keys, problem) in [
+            (String::new(), "names no caller"),
+            (format!("nitrosend {}", token("a")), "expected a name"),
+            (format!("Nitrosend 4 {}", token("a")), "a name is"),
+            (format!("nitrosend 0 {}", token("a")), "connections must be"),
+            (
+                format!("nitrosend 17 {}", token("a")),
+                "connections must be",
+            ),
+            ("nitrosend 4 short".to_owned(), "a token must be"),
+            (
+                format!("a 4 {}\na 4 {}", token("a"), token("b")),
+                "named twice",
+            ),
+            (format!("a 4 {}\nb 4 {}", token("a"), token("a")), "already"),
+            (
+                format!("a 12 {}\nb 5 {}", token("a"), token("b")),
+                "add up to 17",
+            ),
+        ] {
+            let error = callers(&keys).err().unwrap();
+            assert!(error.contains(problem), "{keys:?}: {error}");
+            assert!(!error.contains(&token("a")), "{error}");
+        }
+    }
+
+    #[test]
+    fn said_keeps_the_first_line_printable_and_short() {
+        let mut reply = Reply::new(250, "2.1.5 OK \u{7}x\tthere");
+        reply.lines.push("second line".to_owned());
+        assert_eq!(said(&reply).as_deref(), Some("250 2.1.5 OK xthere"));
+        let long = Reply::new(550, "5.1.1 ".to_owned() + &"y".repeat(400));
+        assert_eq!(said(&long).unwrap().len(), SAID_LIMIT);
+        assert!(Observation::new("timeout", None).said.is_none());
     }
 
     #[test]

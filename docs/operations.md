@@ -228,19 +228,31 @@ egress and a controlled SMTP envelope sender on that identity:
 ```sh
 nitromta probe --listen 127.0.0.1:9080 --source-ip <probe-ipv4> \
   --helo <probe-hostname> --sender <probe-envelope-address> \
-  --token-file <private-token-file>
+  --keys-file <private-keys-file>
 ```
 
-The listener requires loopback. Connect it to the calling application through
-a private HTTPS reverse proxy with access restricted to that application.
-Use a random bearer token of at least 32 characters, stored in the token file
-and the caller's credentials. Give the probe egress matching forward and
-reverse DNS and authorize the envelope sender domain for that IP.
+The listener requires loopback. Connect it to the calling applications through
+a private HTTPS reverse proxy with access restricted to them. The keys file
+holds one line for each caller: a name, the connections it may hold at once,
+and its random bearer token of at least 32 characters, also kept in that
+caller's credentials:
+
+```text
+nitrosend 12 <token>
+sourcey 4 <token>
+```
+
+The callers' connections add up to 16 at most. A caller already holding its
+share gets `429` at once, so one caller's burst never takes the connections
+another is owed. Callers share the egress and its cooldowns. Give the probe
+egress matching forward and reverse DNS and authorize the envelope sender
+domain for that IP.
 
 Send one JSON object with `recipient`, the resolved MX `host`, and its public
 IPv4 `ip` to `POST /v1/probes`, using `Authorization: Bearer <token>`. The
 caller owns DNS. The probe connects to the supplied public IPv4 on TCP 25,
 requires certificate-verified STARTTLS, issues the SMTP envelope and closes
-after the recipient reply. It returns `stage`, `code`, `enhanced_code`, and
-`elapsed_ms`. Receiver throttling can return a short-lived cooldown instead
+after the recipient reply. It returns `stage`, `code`, `enhanced_code`,
+`elapsed_ms`, and `said`, the first line of the reply it stopped at with its
+code, in printable ASCII and at most 200 characters. Receiver throttling can return a short-lived cooldown instead
 of a new observation. Callers interpret results and decide whether to retry.
