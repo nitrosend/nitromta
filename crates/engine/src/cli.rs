@@ -20,7 +20,7 @@ const USAGE: &str =
 
   run --config <file>             serve
   probe --listen <loopback:port> --source-ip <ipv4> --helo <name>
-        --sender <address> --token-file <file>   serve recipient observations
+        --sender <address> --keys-file <file>    serve recipient observations
   check --config <file>           check a stopped engine's store
   key --to <file>                 write the installation's next key
   key list --config <file>        the installation's keys, by ID, and which seals
@@ -205,7 +205,7 @@ pub fn command(options: &Options) -> Result<(), String> {
             Ok(())
         }
         ["probe"] => {
-            options.only(&["listen", "source-ip", "helo", "sender", "token-file"])?;
+            options.only(&["listen", "source-ip", "helo", "sender", "keys-file"])?;
             crate::probe::run(crate::probe::Config {
                 listen: options
                     .required("listen")?
@@ -217,7 +217,7 @@ pub fn command(options: &Options) -> Result<(), String> {
                     .map_err(|_| "--source-ip must be an IPv4 address")?,
                 helo: options.required("helo")?,
                 sender: options.required("sender")?,
-                token_file: Path::new(options.required("token-file")?),
+                keys_file: Path::new(options.required("keys-file")?),
             })
         }
         ["check"] => {
