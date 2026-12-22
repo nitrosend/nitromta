@@ -46,8 +46,8 @@ rusqlite = { version = "0.41.0", default-features = false, features = ["backup",
 rustix = { version = "1.1.6", features = ["fs", "param", "process", "thread"] }
 rustls = "0.23.46"
 rustls-webpki = "0.103.16"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 smtp-proto = "0.2.5"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26.6"
