@@ -25,6 +25,8 @@ use tokio_rustls::TlsConnector;
 
 const REQUEST_LIMIT: usize = 1024;
 const CONNECTIONS: usize = 16;
+// Leave room for health and explicit overload responses while SMTP slots are full.
+const HTTP_CONNECTIONS: usize = CONNECTIONS + 4;
 const DEADLINE: Duration = Duration::from_secs(10);
 const COOLDOWN: Duration = Duration::from_secs(60);
 /// The most of a reply's first line an observation carries.
@@ -303,7 +305,14 @@ async fn serve(listen: SocketAddr, probe: Arc<Probe>) -> std::io::Result<()> {
         crate::delivery::socket(egress.source.ip(), Some(egress.source))?;
     }
     let listener = TcpListener::bind(listen).await?;
-    let limit = Arc::new(Semaphore::new(CONNECTIONS));
+    serve_http(listener, probe, Arc::new(Semaphore::new(HTTP_CONNECTIONS))).await
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    probe: Arc<Probe>,
+    limit: Arc<Semaphore>,
+) -> std::io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let Ok(permit) = limit.clone().try_acquire_owned() else {
@@ -720,6 +729,47 @@ mod tests {
             tls: TlsConnector::from(crate::tls::verified(rustls::RootCertStore::empty()).unwrap()),
             cooling: Mutex::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn full_smtp_capacity_still_answers_health_and_overload_over_http() {
+        let keys = format!(
+            "nitrosend 12 {}\nsourcey 4 {}",
+            "n".repeat(32),
+            "s".repeat(32)
+        );
+        let probe = Arc::new(probe_with(&keys));
+        let _nitrosend = probe.callers[0].slots.try_acquire_many(12).unwrap();
+        let _sourcey = probe.callers[1].slots.try_acquire_many(4).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limit = Arc::new(Semaphore::new(HTTP_CONNECTIONS));
+        let _active_requests = limit.try_acquire_many(CONNECTIONS as u32).unwrap();
+        let server = tokio::spawn(serve_http(listener, probe.clone(), limit.clone()));
+
+        for (method, path, token, expected) in [
+            ("GET", "/healthz", "n", "200 OK"),
+            ("GET", "/healthz", "s", "200 OK"),
+            ("POST", "/v1/probes", "s", "429 Too Many Requests"),
+        ] {
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            let token = token.repeat(32);
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                BufReader::new(socket).read_line(&mut reply),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply.trim_end(), format!("HTTP/1.1 {expected}"));
+        }
+
+        server.abort();
     }
 
     #[test]

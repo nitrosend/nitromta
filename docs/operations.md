@@ -253,8 +253,11 @@ sender domain for that IP. The probe refuses to start unless it can bind every
 egress it is given.
 
 `GET /healthz` with a caller's bearer token answers `200` and that caller's
-name, without opening a connection, so a caller can watch that the probe is up
-and still knows its key.
+name, without opening an SMTP connection, so a caller can check the listener
+and its key. The HTTP listener has room to serve health and overload replies
+while all 16 SMTP slots are active. Check an owned mailbox and an absent
+address from each application's deployed path to qualify outbound SMTP after
+replacing a probe or changing its egress.
 
 Send one JSON object with `recipient`, the resolved MX `host`, and its public
 IPv4 `ip` to `POST /v1/probes`, using `Authorization: Bearer <token>`. The
